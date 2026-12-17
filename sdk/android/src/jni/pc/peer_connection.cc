@@ -445,7 +445,6 @@ void PeerConnectionObserverJni::OnRemoveStream(
     // (react-native-webrtc#1787, livekit/react-native-webrtc#77).
     RTC_LOG(LS_WARNING) << "OnRemoveStream: unknown stream " << stream.get()
                         << ", ignoring";
-    RTC_ALLOW_PLAN_B_DEPRECATION_END();
     return;
   }
   Java_Observer_onRemoveStream(env, j_observer_global_,
