@@ -22,8 +22,9 @@
 #include <mach/mach_time.h>
 #include <cmath>
 #include <ios>
-#include <sstream>
 #include <optional>
+#include <sstream>
+#include <utility>
 
 #include "api/array_view.h"
 #include "api/audio/audio_processing_options_resolver.h"
@@ -582,11 +583,15 @@ int32_t AudioEngineDevice::StopRecording() {
 // ----------------------------------------------------------------------------------------------------
 // AudioSessionObserver
 
-void AudioEngineDevice::OnInterruptionBegin() {
-  LOGI() << "OnInterruptionBegin";
+void AudioEngineDevice::OnInterruptionBegin(uint32_t reason) {
+  LOGI() << "OnInterruptionBegin reason: " << reason;
 
   RTC_DCHECK(thread_);
-  thread_->PostTask(SafeTask(safety_, [this] {
+  thread_->PostTask(SafeTask(safety_, [this, reason] {
+    RTC_DCHECK_RUN_ON(thread_);
+    if (observer_ != nullptr) {
+      observer_->OnAudioSessionInterruptionBegan(reason);
+    }
     int32_t result = this->ModifyEngineState([](EngineState state) -> EngineState {
       state.is_interrupted = true;
       return state;
@@ -601,7 +606,11 @@ void AudioEngineDevice::OnInterruptionEnd(bool should_resume) {
   LOGI() << "OnInterruptionEnd should_resume: " << should_resume;
 
   RTC_DCHECK(thread_);
-  thread_->PostTask(SafeTask(safety_, [this] {
+  thread_->PostTask(SafeTask(safety_, [this, should_resume] {
+    RTC_DCHECK_RUN_ON(thread_);
+    if (observer_ != nullptr) {
+      observer_->OnAudioSessionInterruptionEnded(should_resume);
+    }
     int32_t result = this->ModifyEngineState([](EngineState state) -> EngineState {
       state.is_interrupted = false;
       return state;
@@ -625,6 +634,18 @@ void AudioEngineDevice::OnCanPlayOrRecordChange(bool can_play_or_record) {
 void AudioEngineDevice::OnChangedOutputVolume() {
   LOGI() << "OnChangedOutputVolume";
   RTC_DCHECK(thread_);
+}
+
+void AudioEngineDevice::OnMediaServicesReset() {
+  LOGI() << "OnMediaServicesReset";
+
+  RTC_DCHECK(thread_);
+  thread_->PostTask(SafeTask(safety_, [this] {
+    RTC_DCHECK_RUN_ON(thread_);
+    if (observer_ != nullptr) {
+      observer_->OnAudioSessionMediaServicesReset();
+    }
+  }));
 }
 
 // ----------------------------------------------------------------------------------------------------
@@ -1272,6 +1293,11 @@ int32_t AudioEngineDevice::PlayoutDelay(uint16_t* delayMS) const {
   return 0;
 }
 
+void AudioEngineDevice::SetFaultInjectorForTesting(std::function<int32_t(FaultPoint)> injector) {
+  RTC_DCHECK_RUN_ON(thread_);
+  fault_injector_ = std::move(injector);
+}
+
 bool AudioEngineDevice::IsEngineRunning() {
   LOGI() << "IsEngineRunning";
   RTC_DCHECK_RUN_ON(thread_);
@@ -1832,8 +1858,8 @@ int32_t AudioEngineDevice::ApplyManualEngineState(EngineStateUpdate state) {
       int32_t result = observer_->OnEngineDidStop(
           engine_manual_input_, state.next.IsOutputEnabled(), state.next.IsInputEnabled());
       if (result != 0) {
+        // Teardown hooks cannot fail the operation, see AudioDeviceObserver.
         LOGE() << "Call to OnEngineDidStop returned error: " << result;
-        return rollback(result);
       }
     }
   }
@@ -1884,6 +1910,22 @@ int32_t AudioEngineDevice::ApplyManualEngineState(EngineStateUpdate state) {
         LOGE() << "Call to OnEngineDidCreate returned error: " << result;
         return rollback(result);
       }
+      rollback_actions.push_back([this]() {
+        RTC_DCHECK_RUN_ON(thread_);
+        // An observer may set up per-engine state in OnEngineDidCreate, such as
+        // attaching its own nodes, and only tear it down in OnEngineWillRelease.
+        // If a later step fails, the create rollback drops this engine, so tell
+        // the observer first. The engine is still valid here because this runs
+        // before the create rollback. The result is only logged since the
+        // rollback itself cannot be aborted.
+        if (observer_ != nullptr) {
+          LOGW() << "Create rolled back after OnEngineDidCreate, notifying observer (Manual)";
+          int32_t result = observer_->OnEngineWillRelease(engine_manual_input_);
+          if (result != 0) {
+            LOGE() << "Call to OnEngineWillRelease returned error during rollback: " << result;
+          }
+        }
+      });
     }
   }
 
@@ -1900,6 +1942,24 @@ int32_t AudioEngineDevice::ApplyManualEngineState(EngineStateUpdate state) {
       LOGE() << "Call to OnEngineWillEnable returned error: " << result;
       return rollback(result);
     }
+    rollback_actions.push_back([this, state]() {
+      RTC_DCHECK_RUN_ON(thread_);
+      // Compensate the observer if a later step of this enable operation fails.
+      // It may have configured and activated the audio session for the enable
+      // that will now never happen, and without this call it is never told the
+      // engine rolled back. Reuses OnEngineDidDisable with the previous state so
+      // existing observers release what they acquired without adopting a new
+      // callback. The result is only logged since the rollback itself cannot be
+      // aborted.
+      if (observer_ != nullptr) {
+        LOGW() << "Enable rolled back after OnEngineWillEnable, notifying observer (Manual)";
+        int32_t result = observer_->OnEngineDidDisable(
+            engine_manual_input_, state.prev.IsOutputEnabled(), state.prev.IsInputEnabled());
+        if (result != 0) {
+          LOGE() << "Call to OnEngineDidDisable returned error during rollback: " << result;
+        }
+      }
+    });
   }
 
   if (state.next.IsOutputEnabled() && !state.prev.IsOutputEnabled()) {
@@ -1966,8 +2026,8 @@ int32_t AudioEngineDevice::ApplyManualEngineState(EngineStateUpdate state) {
     int32_t result = observer_->OnEngineDidDisable(
         engine_manual_input_, state.next.IsOutputEnabled(), state.next.IsInputEnabled());
     if (result != 0) {
+      // Teardown hooks cannot fail the operation, see AudioDeviceObserver.
       LOGE() << "Call to OnEngineDidDisable returned error: " << result;
-      return rollback(result);
     }
   }
 
@@ -2087,8 +2147,8 @@ int32_t AudioEngineDevice::ApplyManualEngineState(EngineStateUpdate state) {
     if (observer_ != nullptr) {
       int32_t result = observer_->OnEngineWillRelease(engine_manual_input_);
       if (result != 0) {
+        // Teardown hooks cannot fail the operation, see AudioDeviceObserver.
         LOGE() << "Call to OnEngineWillRelease returned error: " << result;
-        return rollback(result);
       }
     }
     LOGI() << "Releasing AVAudioEngine (Manual)...";
@@ -2163,14 +2223,17 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
     LOGI() << " [HW] engine: nil";
   }
 
+  // Which steps this transition takes, see PlanDeviceTransition. Steps that
+  // also depend on runtime facts (whether the engine runs, whether a buffer
+  // plays) check those here.
+  const TransitionPlan plan = audio_engine::PlanDeviceTransition(state);
+
   // Whether VP was previously configured on the current hardware's inputNode.
   // False after engine recreate (fresh engine, VP defaults to off) or when
   // input was not previously enabled (VP never applied to hardware).
   // Used to derive effective previous values for all VP properties without
   // potentially unsafe hardware reads.
-  const bool vp_was_configured = !state.IsEngineRecreateRequired() &&
-                                  state.prev.IsInputEnabled() &&
-                                  state.prev.voice_processing_enabled;
+  const bool vp_was_configured = plan.voice_processing_was_configured;
 
   std::vector<std::function<void()>> rollback_actions;
 
@@ -2186,9 +2249,13 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
   // --------------------------------------------------------------------------------------------
   // Step: Stop AVAudioEngine
   //
-  if (state.prev.IsAnyRunning() &&
-      (!state.next.IsAnyRunning() || state.IsEngineRestartRequired() ||
-       state.DidBeginInterruption() || state.IsEngineRecreateRequired())) {
+  // An engine started during an interruption is still set up as running when
+  // the interruption ends. If the session was deactivated meanwhile, the engine
+  // stopped without this step, so run it before the start below.
+  const bool engine_stopped_during_interruption =
+      plan.stop_engine_if_stopped_during_interruption && configuration_observer_ != nullptr &&
+      !engine_device_.running;
+  if (plan.stop_engine || engine_stopped_during_interruption) {
     LOGI() << "Stopping AVAudioEngine...";
 
     if (configuration_observer_ != nullptr) {
@@ -2206,8 +2273,8 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
         int32_t result = observer_->OnEngineDidStop(engine_device_, state.next.IsOutputEnabled(),
                                                     state.next.IsInputEnabled());
         if (result != 0) {
+          // Teardown hooks cannot fail the operation, see AudioDeviceObserver.
           LOGE() << "Call to OnEngineDidStop returned error: " << result;
-          return rollback(result);
         }
       }
     }
@@ -2216,8 +2283,7 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
   // --------------------------------------------------------------------------------------------
   // Step: Stop playout buffer
   //
-  if ((!state.next.IsOutputEnabled() || state.IsEngineRecreateRequired()) &&
-      audio_device_buffer_->IsPlaying()) {
+  if (plan.stop_playout_buffer && audio_device_buffer_->IsPlaying()) {
     LOGI() << "Stopping Playout buffer...";
     if (engine_device_ != nullptr) {
       // Rendering must be stopped first.
@@ -2229,8 +2295,7 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
   // --------------------------------------------------------------------------------------------
   // Step: Stop recording buffer
   //
-  if ((!state.next.IsInputEnabled() || state.IsEngineRecreateRequired()) &&
-      audio_device_buffer_->IsRecording()) {
+  if (plan.stop_record_buffer && audio_device_buffer_->IsRecording()) {
     LOGI() << "Stopping Record buffer...";
     if (engine_device_ != nullptr) {
       // Rendering must be stopped first.
@@ -2242,7 +2307,7 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
   // --------------------------------------------------------------------------------------------
   // Step: Recreate AVAudioEngine
   //
-  if (state.IsEngineRecreateRequired()) {
+  if (plan.release_engine) {
     LOGI() << "Recreate required, releasing AVAudioEngine...";
 
     if (engine_device_ != nil) {
@@ -2252,8 +2317,8 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
     if (observer_ != nullptr && engine_device_ != nil) {
       int32_t result = observer_->OnEngineWillRelease(engine_device_);
       if (result != 0) {
+        // Teardown hooks cannot fail the operation, see AudioDeviceObserver.
         LOGE() << "Call to OnEngineWillRelease returned error: " << result;
-        return rollback(result);
       }
     }
 
@@ -2263,8 +2328,7 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
   // --------------------------------------------------------------------------------------------
   // Step: Create AVAudioEngine
   //
-  if (state.next.IsAnyEnabled() &&
-      (!state.prev.IsAnyEnabled() || state.IsEngineRecreateRequired())) {
+  if (plan.create_engine) {
     LOGI() << "Creating AVAudioEngine (device)...";
     RTC_DCHECK(engine_device_ == nil);
 
@@ -2286,13 +2350,29 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
         LOGE() << "Call to OnEngineDidCreate returned error: " << result;
         return rollback(result);
       }
+      rollback_actions.push_back([this]() {
+        RTC_DCHECK_RUN_ON(thread_);
+        // An observer may set up per-engine state in OnEngineDidCreate, such as
+        // attaching its own nodes, and only tear it down in OnEngineWillRelease.
+        // If a later step fails, the create rollback drops this engine, so tell
+        // the observer first. The engine is still valid here because this runs
+        // before the create rollback. The result is only logged since the
+        // rollback itself cannot be aborted.
+        if (observer_ != nullptr) {
+          LOGW() << "Create rolled back after OnEngineDidCreate, notifying observer";
+          int32_t result = observer_->OnEngineWillRelease(engine_device_);
+          if (result != 0) {
+            LOGE() << "Call to OnEngineWillRelease returned error during rollback: " << result;
+          }
+        }
+      });
     }
   }
 
   // --------------------------------------------------------------------------------------------
   // Step: Trigger "engine will enable" event
   //
-  if (state.DidAnyEnable() && observer_ != nullptr) {
+  if (plan.will_enable && observer_ != nullptr) {
     // Invoke here before configuring nodes. In iOS, session configuration is required before
     // enabling AGC, muted talker etc.
     // Voice processing is resolved in `state.next` but not committed to
@@ -2312,15 +2392,33 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
       LOGE() << "Call to OnEngineWillEnable returned error: " << result;
       return rollback(result);
     }
+    rollback_actions.push_back([this, state]() {
+      RTC_DCHECK_RUN_ON(thread_);
+      // Compensate the observer if a later step of this enable operation fails.
+      // It may have configured and activated the audio session for the enable
+      // that will now never happen, and without this call it is never told the
+      // engine rolled back. Reuses OnEngineDidDisable with the previous state so
+      // existing observers release what they acquired without adopting a new
+      // callback. The result is only logged since the rollback itself cannot be
+      // aborted.
+      if (observer_ != nullptr) {
+        LOGW() << "Enable rolled back after OnEngineWillEnable, notifying observer";
+        int32_t result = observer_->OnEngineDidDisable(engine_device_, state.prev.IsOutputEnabled(),
+                                                       state.prev.IsInputEnabled());
+        if (result != 0) {
+          LOGE() << "Call to OnEngineDidDisable returned error during rollback: " << result;
+        }
+      }
+    });
   }
 
   // --------------------------------------------------------------------------------------------
   // Step: Check microphone permission and audio session category
   //
-  if (state.DidAnyEnable()) {
+  if (plan.check_session_category) {
     // Safety checks for device rendering mode with recording enabled
     // At this point mic permissions / session should be configured for recording.
-    if (state.DidEnableInput()) {
+    if (plan.check_microphone_permission) {
       LOGI() << "Checking microphone permission...";
       // Passively check the current authorization status to fail early without blocking.
       // Requesting permission is the SDK's responsibility (gated to the foreground).
@@ -2346,8 +2444,7 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
   // --------------------------------------------------------------------------------------------
   // Step: Configure Voice-Processing I/O
   //
-  if (state.next.IsInputEnabled() &&
-      vp_was_configured != state.next.voice_processing_enabled) {
+  if (plan.configure_voice_processing) {
 #if TARGET_OS_SIMULATOR
     LOGI() << "setVoiceProcessingEnabled (input): "
            << (state.next.voice_processing_enabled ? "YES" : "NO") << " (Ignored on Simulator)";
@@ -2412,8 +2509,7 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
   // --------------------------------------------------------------------------------------------
   // Step: Enable output
   //
-  if (state.next.IsOutputEnabled() &&
-      (!state.prev.IsOutputEnabled() || state.IsEngineRecreateRequired())) {
+  if (plan.enable_output) {
     LOGI() << "Enabling output for AVAudioEngine...";
     RTC_DCHECK(!engine_device_.running);
 
@@ -2515,8 +2611,7 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
       }
     }
 
-  } else if ((state.prev.IsOutputEnabled() && !state.next.IsOutputEnabled()) &&
-             !state.IsEngineRecreateRequired()) {
+  } else if (plan.disable_output) {
     LOGI() << "Disabling output for AVAudioEngine...";
     RTC_DCHECK(!engine_device_.running);
 
@@ -2538,8 +2633,7 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
   // --------------------------------------------------------------------------------------------
   // Step: Enable input
   //
-  if (state.next.IsInputEnabled() &&
-      (!state.prev.IsInputEnabled() || state.IsEngineRecreateRequired())) {
+  if (plan.enable_input) {
     LOGI() << "Enabling input for AVAudioEngine...";
     RTC_DCHECK(!engine_device_.running);
 
@@ -2732,8 +2826,7 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
       return rollback(kAudioEngineDeviceFormatError);
     }
 
-  } else if ((state.prev.IsInputEnabled() && !state.next.IsInputEnabled()) &&
-             !state.IsEngineRecreateRequired()) {
+  } else if (plan.disable_input) {
     LOGI() << "Disabling input for AVAudioEngine...";
     RTC_DCHECK(!engine_device_.running);
 
@@ -2786,12 +2879,12 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
   // --------------------------------------------------------------------------------------------
   // Step: Trigger "engine did disable" event
   //
-  if (state.DidAnyDisable() && observer_ != nullptr) {
+  if (plan.did_disable && observer_ != nullptr) {
     int32_t result = observer_->OnEngineDidDisable(engine_device_, state.next.IsOutputEnabled(),
                                                    state.next.IsInputEnabled());
     if (result != 0) {
+      // Teardown hooks cannot fail the operation, see AudioDeviceObserver.
       LOGE() << "Call to OnEngineDidDisable returned error: " << result;
-      return rollback(result);
     }
   }
 
@@ -2827,10 +2920,7 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
   // Step: Configure other audio ducking
   //
 #if !TARGET_OS_TV
-  if (state.next.IsInputEnabled() && state.next.voice_processing_enabled &&
-      (!vp_was_configured ||
-       state.prev.advanced_ducking != state.next.advanced_ducking ||
-       state.prev.ducking_level != state.next.ducking_level)) {
+  if (plan.configure_ducking) {
     // Other audio ducking.
     // iOS 17.0+, iPadOS 17.0+, Mac Catalyst 17.0+, macOS 14.0+, visionOS 1.0+
     if (@available(iOS 17.0, macCatalyst 17.0, macOS 14.0, visionOS 1.0, *)) {
@@ -2847,9 +2937,7 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
   // --------------------------------------------------------------------------------------------
   // Step: Bypass voice processing
   //
-  if (state.next.IsInputEnabled() && state.next.voice_processing_enabled &&
-      (!vp_was_configured ||
-       state.prev.voice_processing_bypassed != state.next.voice_processing_bypassed)) {
+  if (plan.configure_voice_processing_bypass) {
     LOGI() << "setting voiceProcessingBypassed: " << state.next.voice_processing_bypassed;
     InputNode(state).voiceProcessingBypassed = state.next.voice_processing_bypassed;
   }
@@ -2857,9 +2945,7 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
   // --------------------------------------------------------------------------------------------
   // Step: Configure AGC
   //
-  if (state.next.IsInputEnabled() && state.next.voice_processing_enabled &&
-      (!vp_was_configured ||
-       state.prev.voice_processing_agc_enabled != state.next.voice_processing_agc_enabled)) {
+  if (plan.configure_agc) {
     LOGI() << "setting voiceProcessingAGCEnabled: " << state.next.voice_processing_agc_enabled;
     InputNode(state).voiceProcessingAGCEnabled = state.next.voice_processing_agc_enabled;
   }
@@ -2868,8 +2954,7 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
   // Step: Configure device (macOS only)
   //
 #if TARGET_OS_OSX
-  if (state.next.IsAnyEnabled() &&
-      (!state.prev.IsAnyEnabled() || state.IsEngineRecreateRequired())) {
+  if (plan.configure_devices) {
     if (state.next.IsInputEnabled()) {
       uint32_t requested_input_device_id = state.next.input_device_id;
 
@@ -2919,7 +3004,7 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
   // --------------------------------------------------------------------------------------------
   // Step: Start playout buffer
   //
-  if (state.next.IsOutputEnabled() && !audio_device_buffer_->IsPlaying()) {
+  if (plan.start_playout_buffer && !audio_device_buffer_->IsPlaying()) {
     if (engine_device_ != nullptr) {
       // Rendering must be stopped first.
       RTC_DCHECK(!engine_device_.running);
@@ -2941,7 +3026,7 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
   // --------------------------------------------------------------------------------------------
   // Step: Start recording buffer
   //
-  if (state.next.IsInputEnabled() && !audio_device_buffer_->IsRecording()) {
+  if (plan.start_record_buffer && !audio_device_buffer_->IsRecording()) {
     if (engine_device_ != nullptr) {
       // Rendering must be stopped first.
       RTC_DCHECK(!engine_device_.running);
@@ -2963,15 +3048,26 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
   // --------------------------------------------------------------------------------------------
   // Step: Start engine
   //
-  if (state.next.IsAnyRunning()) {
-    if (!state.prev.IsAnyRunning() || state.DidEndInterruption() ||
-        state.IsEngineRestartRequired() || state.IsEngineRecreateRequired()) {
+  if (plan.start_engine || plan.start_engine_if_not_running) {
+    // An engine started during the interruption may still be running at its
+    // end. Starting it again would register a second configuration observer.
+    const bool resume_after_interruption =
+        plan.start_engine_if_not_running && !engine_device_.running;
+    if (plan.start_engine || resume_after_interruption) {
       if (observer_ != nullptr) {
         int32_t result = observer_->OnEngineWillStart(engine_device_, state.next.IsOutputEnabled(),
                                                       state.next.IsInputEnabled());
         if (result != 0) {
           LOGE() << "Call to OnEngineWillStart returned error: " << result;
           return rollback(result);
+        }
+      }
+
+      if (fault_injector_) {
+        int32_t injected = fault_injector_(FaultPoint::kStartEngine);
+        if (injected != 0) {
+          LOGE() << "Injected engine start failure: " << injected;
+          return rollback(injected);
         }
       }
 
@@ -3067,7 +3163,7 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
   // --------------------------------------------------------------------------------------------
   // Step: Release AVAudioEngine
   //
-  if (state.prev.IsAnyEnabled() && !state.next.IsAnyEnabled()) {
+  if (plan.final_release) {
     RTC_DCHECK(engine_device_ != nullptr);
 
     StopDeviceEngineAudioUnits();
@@ -3075,8 +3171,8 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
     if (observer_ != nullptr) {
       int32_t result = observer_->OnEngineWillRelease(engine_device_);
       if (result != 0) {
+        // Teardown hooks cannot fail the operation, see AudioDeviceObserver.
         LOGE() << "Call to OnEngineWillRelease returned error: " << result;
-        return rollback(result);
       }
     }
 

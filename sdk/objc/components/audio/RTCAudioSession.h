@@ -38,6 +38,18 @@ RTC_OBJC_EXPORT
 - (void)audioSessionDidBeginInterruption:
     (RTC_OBJC_TYPE(RTCAudioSession) *)session;
 
+/** Called on a system notification thread when AVAudioSession starts an
+ *  interruption event, with the notification's
+ *  AVAudioSessionInterruptionReasonKey value. The reason is
+ *  AVAudioSessionInterruptionReasonDefault when the notification has none.
+ *  A delegate that implements this method does not also receive
+ *  audioSessionDidBeginInterruption:.
+ */
+- (void)audioSessionDidBeginInterruption:
+            (RTC_OBJC_TYPE(RTCAudioSession) *)session
+                                  reason:
+                                      (AVAudioSessionInterruptionReason)reason;
+
 /** Called on a system notification thread when AVAudioSession ends an
  *  interruption event.
  */
@@ -209,8 +221,15 @@ RTC_OBJC_EXPORT
  */
 @property(nonatomic) BOOL ignoresPreferredAttributeConfigurationErrors;
 
-/** Number of times setActive:YES has succeeded without a balanced call to
- *  setActive:NO.
+/** Balance of successful setActive:YES calls and matching setActive:NO
+ *  calls. External activations reported through audioSessionDidActivate:
+ *  also increment the count. audioSessionDidDeactivate: decrements it.
+ *
+ *  When the system ends an interruption, media services are lost or reset,
+ *  or the app becomes active while interrupted, RTCAudioSession attempts
+ *  to reactivate the session only if this count is positive. At zero or
+ *  below it leaves activation unchanged. Delegates receive the event even
+ *  if reactivation fails.
  */
 @property(nonatomic, readonly) int activationCount;
 
